@@ -16,7 +16,7 @@ import wave
 
 import numpy as np
 
-from src.media import _NO_WINDOW
+from src.media import _NO_WINDOW, tool
 
 
 def loudness_per_second(wav_path: str, duration: float) -> np.ndarray:
@@ -47,7 +47,7 @@ def motion_per_second(video_path: str, duration: float) -> np.ndarray:
     with tempfile.TemporaryFile() as err:
         proc = subprocess.run(
             [
-                "ffmpeg", "-hide_banner", "-nostats", "-loglevel", "info",
+                tool("ffmpeg"), "-hide_banner", "-nostats", "-loglevel", "info",
                 "-skip_frame", "nokey", "-i", video_path, "-an",
                 "-vf", f"scale={w}:{h},format=gray,showinfo",
                 "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",

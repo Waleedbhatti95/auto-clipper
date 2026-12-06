@@ -48,6 +48,8 @@ h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .top-note { font-size: 12px; color: var(--muted); }
 
+.banner { max-width: 1160px; margin: 0 auto 8px; padding: 12px 16px; border-radius: 10px; background: color-mix(in srgb, var(--danger) 12%, var(--card)); color: var(--danger); font-weight: 500; }
+
 /* generic */
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
 .btn { appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 16px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: transform .06s, opacity .15s, background .15s; white-space: nowrap; }

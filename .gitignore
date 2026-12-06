@@ -31,3 +31,9 @@ models/*
 
 # Local dev tooling
 .claude/
+
+# Build output
+.build-venv/
+build/
+dist/
+packaging/clipper.ico

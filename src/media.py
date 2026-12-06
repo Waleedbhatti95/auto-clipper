@@ -5,23 +5,49 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from typing import Optional
 
 # Hide the console window that subprocesses would otherwise flash on Windows.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def app_dir() -> str:
+    """Folder of Clipper.exe when packaged, otherwise the project root."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def tool(name: str) -> str:
+    """Path to ffmpeg / ffprobe: an 'ffmpeg' folder next to the app wins, then PATH."""
+    exe = name + (".exe" if os.name == "nt" else "")
+    for cand in (os.path.join(app_dir(), "ffmpeg", exe), os.path.join(app_dir(), "ffmpeg", "bin", exe),
+                 os.path.join(app_dir(), exe)):
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which(name) or name
+
+
+FFMPEG_HELP = (
+    "FFmpeg was not found. Install it by opening PowerShell and running:  winget install Gyan.FFmpeg  "
+    "then restart Clipper. (Or put ffmpeg.exe and ffprobe.exe in a folder named 'ffmpeg' next to Clipper.exe.)"
+)
+
+
+def has_tools() -> bool:
+    return all(os.path.isfile(tool(t)) or shutil.which(tool(t)) for t in ("ffmpeg", "ffprobe"))
+
+
 def require_tools() -> None:
-    missing = [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
-    if missing:
-        raise RuntimeError(
-            f"Missing required tool(s): {', '.join(missing)}. "
-            "Install FFmpeg and make sure it is on your PATH (winget install Gyan.FFmpeg)."
-        )
+    if not has_tools():
+        raise RuntimeError(FFMPEG_HELP)
 
 
 def run(cmd: list[str], cwd: Optional[str] = None) -> subprocess.CompletedProcess:
     """Run a command, raising a readable error with the stderr tail on failure."""
+    if cmd and cmd[0] in ("ffmpeg", "ffprobe"):
+        cmd = [tool(cmd[0])] + list(cmd[1:])
     proc = subprocess.run(
         cmd,
         cwd=cwd,
@@ -100,7 +126,7 @@ def detect_bars(src: str, duration: float, width: int, height: int) -> Optional[
     boxes = []
     for frac in (0.1, 0.25, 0.4, 0.55, 0.7, 0.85):
         proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-ss", f"{duration * frac:.2f}", "-t", "1", "-i", src,
+            [tool("ffmpeg"), "-hide_banner", "-ss", f"{duration * frac:.2f}", "-t", "1", "-i", src,
              "-an", "-vf", "fps=4,cropdetect=limit=24:round=2:reset=0:skip=0", "-f", "null", "-"],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_NO_WINDOW,
         )

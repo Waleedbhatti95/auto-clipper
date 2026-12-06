@@ -539,5 +539,11 @@ window.addEventListener("resize", () => drawAll());
   $("language").innerHTML = S.cfg.languages.map((l) => `<option value="${l.code}">${esc(l.name)}</option>`).join("");
   buildStyleTiles();
   $("topNote").textContent = "Runs locally on your PC";
+  if (!S.cfg.ffmpeg_ok) {
+    const b = document.createElement("div");
+    b.className = "banner";
+    b.textContent = S.cfg.ffmpeg_help;
+    document.querySelector(".top").after(b);
+  }
   route();
 })();

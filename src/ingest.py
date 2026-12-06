@@ -49,6 +49,10 @@ def download_video(url: str, dest_dir: str, progress: ProgressFn = None, max_hei
         "fragment_retries": 3,
         "concurrent_fragment_downloads": 4,
     }
+    from src.media import tool
+    ffmpeg = tool("ffmpeg")
+    if os.path.isfile(ffmpeg):
+        opts["ffmpeg_location"] = os.path.dirname(ffmpeg)
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)

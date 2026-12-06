@@ -15,7 +15,11 @@ Paste a link (YouTube, Twitch, Kick, TikTok, X…) or drop a video file, and Cli
 
 Black bars (letterbox/pillarbox) are detected and removed automatically. The analysis and transcript are cached, so changing the style and clicking **Regenerate** only re-renders.
 
-## Run it
+## Download (Windows)
+
+Get **Clipper-windows.zip** from the [Releases page](https://github.com/Waleedbhatti95/auto-clipper/releases/latest), unzip it, install FFmpeg once (`winget install Gyan.FFmpeg`), and double-click **Clipper.exe**. No Python needed.
+
+## Run from source
 
 Requirements: Python 3.10+, and FFmpeg on your PATH (`winget install Gyan.FFmpeg`).
 
@@ -44,6 +48,14 @@ Each video gets a folder `output/<project-id>/` containing the source, the cache
 For a 10-minute 4K, 60 fps video: about 30 s of analysis, about 1.5 min of transcription (`small` model), and about 40 s to render each 30-second clip. An NVIDIA GPU is used automatically for transcription if CUDA is available. Pick **Accuracy → Fast** for quicker transcription.
 
 **Urdu tips:** Urdu-script captions are the most accurate. Roman captions are good for casual talk, but can misspell formal Persian/Arabic vocabulary (news, speeches). **Accuracy → Best** (the `medium` model, a 1.5 GB download, about 2.5× slower) should improve them, since `small` is the weak point here. Urdu/Hindi transcription runs at about real-time speed on CPU.
+
+## Build the exe yourself
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+This creates `dist\Clipper\Clipper.exe` and `dist\Clipper-windows.zip`. Pushing a tag such as `v1.0.1` makes GitHub Actions build the exe and publish it as a Release automatically.
 
 ## Tests
 

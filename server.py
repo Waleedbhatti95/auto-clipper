@@ -8,20 +8,45 @@ import argparse
 import os
 import re
 import shutil
+import socket
+import sys
 import webbrowser
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from src import captions
+from src import captions, media
 from src.ingest import VIDEO_EXTS
 from src.pipeline import DEFAULT_OPTIONS, MODELS, JobStore, sanitize_options
 
+FROZEN = getattr(sys, "frozen", False)  # running as Clipper.exe (PyInstaller)
 ROOT = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.join(ROOT, "output")
-MODELS_DIR = os.path.join(ROOT, "models")
-WEB_DIR = os.path.join(ROOT, "web")
+RESOURCES = getattr(sys, "_MEIPASS", ROOT)
+
+
+def _data_dir() -> str:
+    """Where projects and models live: next to Clipper.exe if writable, else %LOCALAPPDATA%/Clipper."""
+    if not FROZEN:
+        return ROOT
+    here = os.path.join(media.app_dir(), "data")
+    try:
+        os.makedirs(here, exist_ok=True)
+        probe = os.path.join(here, ".write-test")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+        return here
+    except OSError:
+        return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Clipper")
+
+
+DATA_DIR = _data_dir()
+OUTPUT_DIR = os.path.join(DATA_DIR, "output")
+MODELS_DIR = os.path.join(DATA_DIR, "models")
+WEB_DIR = os.path.join(RESOURCES, "web")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(MODELS_DIR, exist_ok=True)
 
 app = FastAPI(title="Auto Clipper")
 store = JobStore(OUTPUT_DIR, MODELS_DIR)
@@ -37,6 +62,7 @@ LANGUAGES = [
 @app.get("/api/config")
 def config():
     return {"styles": captions.style_catalog(), "defaults": DEFAULT_OPTIONS,
+            "ffmpeg_ok": media.has_tools(), "ffmpeg_help": media.FFMPEG_HELP,
             "languages": [{"code": c, "name": n} for c, n in LANGUAGES], "models": list(MODELS)}
 
 
@@ -118,7 +144,18 @@ app.mount("/files", StaticFiles(directory=OUTPUT_DIR), name="files")
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
 
 
-if __name__ == "__main__":
+def _free_port(host: str, start: int) -> int:
+    for port in range(start, start + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, port))
+                return port
+            except OSError:
+                continue
+    raise SystemExit(f"No free port found between {start} and {start + 19}.")
+
+
+def main() -> None:
     import uvicorn
 
     ap = argparse.ArgumentParser(description="Auto Clipper web app")
@@ -126,6 +163,22 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
+    port = _free_port(args.host, args.port)
+    url = f"http://{args.host}:{port}"
+
+    print("=" * 60)
+    print("  Clipper is running at", url)
+    print("  Keep this window open while you use it. Close it to quit.")
+    print("  Projects and models are stored in:", DATA_DIR)
+    if not media.has_tools():
+        print()
+        print("  WARNING:", media.FFMPEG_HELP)
+    print("=" * 60, flush=True)
+
     if not args.no_browser:
-        webbrowser.open(f"http://{args.host}:{args.port}")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+        webbrowser.open(url)
+    uvicorn.run(app, host=args.host, port=port, log_level="warning", log_config=None)
+
+
+if __name__ == "__main__":
+    main()

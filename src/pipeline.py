@@ -22,10 +22,12 @@ import traceback
 import uuid
 from typing import Any, Callable, Optional
 
-from src import analyze, captions, highlights, media, render, transcribe
+from src import analyze, captions, highlights, media, render, roman, transcribe
 from src.ingest import download_video
 
 ACTIVE = ("loading", "queued", "processing")
+FONTS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "fonts")
+URDU_FONT = "Noto Nastaliq Urdu"
 
 DEFAULT_OPTIONS: dict[str, Any] = {
     "num_clips": 3,
@@ -40,6 +42,7 @@ DEFAULT_OPTIONS: dict[str, Any] = {
     "captions": {
         "enabled": True, "style": "bold", "position": "auto", "words": None,
         "uppercase": None, "highlight": None, "size": "m",
+        "script": "roman",       # Urdu/Hindi captions: "roman" (yaar kya hai) or "native"
     },
 }
 
@@ -87,6 +90,8 @@ def sanitize_options(raw: dict | None) -> dict:
         oc["highlight"] = c["highlight"]
     if c.get("size") in ("s", "m", "l"):
         oc["size"] = c["size"]
+    if c.get("script") in ("roman", "native"):
+        oc["script"] = c["script"]
     return o
 
 
@@ -227,8 +232,15 @@ class JobStore:
                     message="Ready", title=title, source_path=src, info=info,
                     preview=f"/files/{job_id}/preview.jpg?t={int(time.time())}")
 
+    @staticmethod
+    def _wants_roman(opts: dict) -> bool:
+        return opts["captions"]["enabled"] and opts["captions"].get("script", "roman") == "roman"
+
     def _transcript_cache(self, job_id: str, opts: dict) -> str:
-        return os.path.join(self.dir(job_id), f"transcript_{opts['model']}_{opts['language'] or 'auto'}.json")
+        lang = opts["language"] or "auto"
+        roman_mode = self._wants_roman(opts) and lang in ("ur", "hi", "auto")
+        suffix = "_roman" if roman_mode else ""
+        return os.path.join(self.dir(job_id), f"transcript_{opts['model']}_{lang}{suffix}.json")
 
     def _analyse(self, job_id: str, src: str, info: dict, opts: dict):
         """Return (loudness, motion, transcript), computing only what is not cached yet."""
@@ -260,7 +272,8 @@ class JobStore:
                 self.update(job_id, stage="transcribe", progress=0.1)
                 transcript = transcribe.transcribe(wav, opts["model"], opts["language"] or None,
                                                    self.models_dir, info["duration"],
-                                                   self._progress(job_id, 0.1, 0.6))
+                                                   self._progress(job_id, 0.1, 0.6),
+                                                   devanagari_for_urdu=self._wants_roman(opts))
                 with open(tr_path, "w", encoding="utf-8") as f:
                     json.dump(transcript, f, ensure_ascii=False)
         finally:
@@ -279,6 +292,11 @@ class JobStore:
 
         loud, motion, tr = self._analyse(job_id, src, info, opts)
         words = tr.get("words", [])
+        caption_font = None
+        if self._wants_roman(opts) and roman.has_devanagari(words):
+            words = roman.romanize_words(words)  # Roman Urdu for captions, titles and scoring
+        elif roman.has_arabic_script(words):
+            caption_font = URDU_FONT
 
         self.update(job_id, stage="detect", progress=0.6, message="Finding viral moments…")
         moments = highlights.find_highlights(info["duration"], loud, motion, words,
@@ -310,11 +328,11 @@ class JobStore:
                     f.write(captions.build_ass(
                         words, m["start"], m["end"], out_w, out_h, cap["style"], cap["position"],
                         cap["words"], cap["uppercase"], cap["highlight"], cap["size"],
-                        anchor_y=anchor if opts["layout"] == "split" else None,
+                        anchor_y=anchor if opts["layout"] == "split" else None, font=caption_font,
                     ))
             out = os.path.join(clips_dir, f"{name}.mp4")
             render.render_clip(src, m["start"], m["end"], out, opts["layout"], src_w, src_h,
-                               opts, ass_path, info.get("has_audio", True), crop)
+                               opts, ass_path, info.get("has_audio", True), crop, FONTS_DIR)
             media.extract_frame(out, min(1.0, (m["end"] - m["start"]) / 2), os.path.join(clips_dir, f"{name}.jpg"), 360)
             q = f"?v={version}"
             clips.append({

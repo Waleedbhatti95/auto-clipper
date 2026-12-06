@@ -4,6 +4,9 @@ const $ = (id) => document.getElementById(id);
 const ACTIVE = ["loading", "queued", "processing"];
 const SWATCHES = [null, "#FFE500", "#2BFF6E", "#00D1FF", "#FF4FD8", "#FF5A36", "#FFFFFF"];
 const SAMPLE = ["this", "is", "actually", "insane", "bro"];
+const SAMPLE_ROMAN = ["yaar", "ye", "to", "kamaal", "hai"];
+const SAMPLE_URDU = ["یار", "یہ", "تو", "کمال", "ہے"];
+const SAMPLE_HINDI = ["यार", "ये", "तो", "कमाल", "है"];
 
 const S = {
   cfg: null,
@@ -236,6 +239,7 @@ const syncers = [
   segBind("splitRatio", (o) => String(o.split_ratio), (o, v) => { o.split_ratio = parseFloat(v); }),
   segBind("capPos", (o) => o.captions.position, (o, v) => { o.captions.position = v; }),
   segBind("capSize", (o) => o.captions.size, (o, v) => { o.captions.size = v; }),
+  segBind("capScript", (o) => o.captions.script || "roman", (o, v) => { o.captions.script = v; }),
   segBind("capWords", (o) => o.captions.words ?? "", (o, v) => { o.captions.words = v ? parseInt(v, 10) : null; }),
   segBind("clipLen", (o) => String(Math.round(o.clip_length)), (o, v) => { o.clip_length = parseFloat(v); }),
 ];
@@ -248,6 +252,7 @@ function syncControls() {
   syncers.forEach((f) => f());
   show("splitOpts", o.layout === "split");
   $("capOn").checked = o.captions.enabled;
+  show("scriptField", ["", "ur", "hi"].includes(o.language || ""));
   show("capOpts", o.captions.enabled);
   const st = styleOf(o.captions.style);
   $("capUpper").checked = o.captions.uppercase ?? st.upper;
@@ -431,6 +436,7 @@ const FONT_CSS = {
   "Impact": ["Impact, 'Haettenschweiler', 'Arial Narrow Bold', sans-serif", 400],
   "Arial": ["Arial, Helvetica, sans-serif", 700],
   "Segoe UI Semibold": ["'Segoe UI', system-ui, sans-serif", 700],
+  "Noto Nastaliq Urdu": ["'Noto Nastaliq Urdu', 'Segoe UI', sans-serif", 700],
 };
 
 function captionHTML(st, opts, words, active, scale) {
@@ -464,15 +470,23 @@ function drawCaption(_W, _H, landscape, anchor) {
   // Same maths as captions.build_ass: size is defined for a 1920px-tall canvas.
   const cssH = $("outCanvas").getBoundingClientRect().height || 1;
   const fontPx = st.size * (cssH / 1920) * (landscape ? 1.25 : 1);
-  const n = Math.min(st.animation === "word" ? 1 : (cap.words || st.words), SAMPLE.length);
-  const words = st.animation === "word" ? ["insane"] : SAMPLE.slice(0, n);
+  // Sample text follows the chosen language / script.
+  const lang = o.language || "";
+  const southAsian = ["ur", "hi"].includes(lang);
+  const native = southAsian && cap.script === "native";
+  const sample = native ? (lang === "ur" ? SAMPLE_URDU : SAMPLE_HINDI) : southAsian ? SAMPLE_ROMAN : SAMPLE;
+  const urduScript = native && lang === "ur";
+  const n = Math.min(st.animation === "word" ? 1 : (cap.words || st.words), sample.length);
+  const words = st.animation === "word" ? [sample[3]] : sample.slice(0, n);
   const active = Math.min(1, words.length - 1);
   let pos = cap.position;
   if (pos === "auto") pos = anchor !== null ? "anchor" : "bottom";
   const center = pos === "top" ? 0.12 + 0.04 : pos === "middle" ? 0.5 : pos === "anchor" ? anchor : (landscape ? 0.86 : 0.74);
   el.style.top = (center * 100) + "%";
   const box = st.box ? `background:#000;padding:.08em .3em;box-decoration-break:clone;-webkit-box-decoration-break:clone;border-radius:3px;` : "";
-  el.innerHTML = `<span style="${textStyle(st, fontPx, cap.size)}${box}">${captionHTML(st, cap, words, active)}</span>`;
+  let style = textStyle(st, fontPx, cap.size);
+  if (urduScript) style = textStyle({ ...st, font: "Noto Nastaliq Urdu" }, fontPx * 0.95, cap.size) + "direction:rtl;line-height:1.9;";
+  el.innerHTML = `<span style="${style}${box}">${captionHTML(st, cap, words, active)}</span>`;
 }
 
 function buildStyleTiles() {

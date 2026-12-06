@@ -105,6 +105,7 @@ def render_clip(
     ass_path: Optional[str] = None,
     has_audio: bool = True,
     crop: Optional[dict] = None,
+    fonts_dir: Optional[str] = None,
 ) -> str:
     out_dir = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(out_dir, exist_ok=True)
@@ -115,7 +116,13 @@ def render_clip(
         # Run FFmpeg inside the clip folder and reference the .ass by bare name:
         # avoids escaping Windows drive letters ("C:") inside the filter string.
         ass_name = os.path.basename(ass_path)
-        graph = graph[: -len("[v]")] + f",ass={ass_name}[v]"
+        ass_opt = f"ass={ass_name}"
+        if fonts_dir and os.path.isdir(fonts_dir):
+            try:  # relative path, again to keep "C:" out of the filter string
+                ass_opt += ":fontsdir=" + os.path.relpath(fonts_dir, out_dir).replace("\\", "/")
+            except ValueError:  # different drive
+                pass
+        graph = graph[: -len("[v]")] + f",{ass_opt}[v]"
 
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",

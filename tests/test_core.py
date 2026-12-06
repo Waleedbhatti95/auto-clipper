@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src import captions, highlights, media, render  # noqa: E402
+from src import captions, highlights, media, render, roman  # noqa: E402
 from src.pipeline import sanitize_options  # noqa: E402
 
 
@@ -50,6 +50,30 @@ class CaptionTests(unittest.TestCase):
     def test_anchor_position_for_split(self):
         ass = captions.build_ass(_words("hello there"), 0, 2, 1080, 1920, "bold", anchor_y=768)
         self.assertIn("\\pos(540,768)", ass)
+
+
+class RomanTests(unittest.TestCase):
+    def test_common_sentence(self):
+        text = "यार क्या हो रहा है भाई ये तो कमाल हो गया।"
+        out = " ".join(roman.romanize_word(w) for w in text.split())
+        self.assertEqual(out, "yaar kya ho raha hai bhai ye to kamaal ho gaya.")
+
+    def test_schwa_deletion_and_spelling(self):
+        cases = {"समझना": "samajhna", "करना": "karna", "रहना": "rehna", "कमल": "kamal",
+                 "दोस्त": "dost", "ख़बर": "khabar", "क़िस्मत": "qismat", "हँसना": "hansna",
+                 "लड़की": "larki", "जल्दी": "jaldi", "ज़रूर": "zaroor", "वक़्त": "waqt"}
+        for dev, expected in cases.items():
+            self.assertEqual(roman.romanize_word(dev), expected, dev)
+
+    def test_leaves_other_scripts_alone(self):
+        self.assertEqual(roman.romanize_word("Hello!"), "Hello!")
+        self.assertEqual(roman.romanize_word("یار"), "یار")
+        self.assertEqual(roman.romanize_word("(नहीं?)"), "(nahi?)")
+
+    def test_script_detection(self):
+        self.assertTrue(roman.has_devanagari([{"word": "यार"}]))
+        self.assertTrue(roman.has_arabic_script([{"word": "یار"}]))
+        self.assertFalse(roman.has_arabic_script([{"word": "yaar"}]))
 
 
 class HighlightTests(unittest.TestCase):
@@ -156,6 +180,16 @@ class RenderSmokeTest(unittest.TestCase):
             info = media.probe(out)
             self.assertEqual((info["width"], info["height"]), (w, h), layout)
             self.assertAlmostEqual(info["duration"], 3.0, delta=0.25)
+
+    def test_urdu_script_captions_with_bundled_font(self):
+        from src.pipeline import FONTS_DIR, URDU_FONT
+        words = [{"start": 0.2 + i * 0.4, "end": 0.5 + i * 0.4, "word": w} for i, w in enumerate("یار یہ تو کمال ہے".split())]
+        ass = os.path.join(self.tmp, "urdu.ass")
+        with open(ass, "w", encoding="utf-8") as f:
+            f.write(captions.build_ass(words, 0, 3, 1080, 1920, "bold", font=URDU_FONT))
+        out = os.path.join(self.tmp, "urdu.mp4")
+        render.render_clip(self.src, 0, 3, out, "crop", 1280, 720, {}, ass, True, None, FONTS_DIR)
+        self.assertEqual(media.probe(out)["height"], 1920)
 
 
 if __name__ == "__main__":

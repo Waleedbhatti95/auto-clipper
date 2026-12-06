@@ -98,11 +98,16 @@ def build_ass(
     highlight: Optional[str] = None,
     size: str = "m",
     anchor_y: Optional[int] = None,
+    font: Optional[str] = None,
 ) -> str:
     """Return the full text of an .ass file for the words inside [clip_start, clip_end]."""
     st = dict(STYLES.get(style_key, STYLES["bold"]))
     if highlight:
         st["highlight"] = highlight
+    if font:
+        # ASS sizes text by the font's line height. Nastaliq's line is ~3.3 em (Latin
+        # fonts ~1.4 em), so it needs ~2.2x the size to look as big on screen.
+        st["font"], st["size"] = font, int(st["size"] * 2.2)
     upper = st["upper"] if uppercase is None else uppercase
     per = int(words_per_line or st["words"])
     if st["animation"] == "word":

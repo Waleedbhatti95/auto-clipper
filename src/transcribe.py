@@ -8,6 +8,11 @@ from typing import Callable, Optional
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 _models: dict = {}
+
+URDU_DEVANAGARI_PROMPT = (
+    "यह उर्दू में बातचीत है। पाकिस्तान, हुकूमत, ज़िंदगी, ख़बर, वक़्त, ज़रूर, शुक्रिया, "
+    "मुश्किल, ख़ुदा, इंशाअल्लाह, तस्दीक़, अफ़राद, यार, भाई।"
+)
 _lock = threading.Lock()
 
 
@@ -63,6 +68,7 @@ def transcribe(
     models_dir: str = "models",
     duration: float = 0.0,
     progress: Optional[Callable[[float, str], None]] = None,
+    devanagari_for_urdu: bool = False,
 ) -> dict:
     """Transcribe ``audio_path``.
 
@@ -71,15 +77,33 @@ def transcribe(
     if progress:
         progress(0.0, f"Loading speech model ({model_size})…")
     model = _load(model_size, models_dir)
+    audio = _read_wav(audio_path)
+
+    # Spoken Urdu and Hindi are the same language. Transcribing in Hindi mode gives
+    # Devanagari, which (unlike Urdu script) writes every vowel, so it can be turned
+    # into readable Roman Urdu afterwards.
+    detected = language
+    if devanagari_for_urdu and not language:
+        if progress:
+            progress(0.0, "Detecting language…")
+        detected, _, _ = model.detect_language(audio=audio, vad_filter=True, language_detection_segments=3)
+    run_language = "hi" if devanagari_for_urdu and detected in ("ur", "hi") else language
+    # Nudge Hindi-mode decoding towards Urdu vocabulary and spelling (nuktas etc.).
+    prompt = URDU_DEVANAGARI_PROMPT if run_language == "hi" and detected == "ur" else None
 
     segments_iter, info = model.transcribe(
-        _read_wav(audio_path),
-        language=language or None,
+        audio,
+        language=run_language or None,
+        initial_prompt=prompt,
         word_timestamps=True,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
         beam_size=1,
         condition_on_previous_text=False,
+        # Fewer fallback retries + no repeated n-grams: noisy audio can otherwise make
+        # Whisper re-decode every segment at 6 temperatures (minutes per segment).
+        temperature=(0.0, 0.3, 0.6),
+        no_repeat_ngram_size=4,
     )
     total = duration or getattr(info, "duration", 0.0) or 1.0
 
@@ -96,4 +120,4 @@ def transcribe(
         if progress:
             progress(min(seg.end / total, 0.999), f"Transcribing… {seg.end / 60:.1f} / {total / 60:.1f} min")
 
-    return {"language": info.language, "words": words, "segments": segments}
+    return {"language": detected or info.language, "words": words, "segments": segments}

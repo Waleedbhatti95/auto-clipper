@@ -28,8 +28,8 @@ scoring:
   hud_weight: 0.2
 
 whisper:
-  model_size: "tiny"
-  language: "en"
+  model_size: "small"      # Urdu ke liye small ya medium behtar kaam karta hai
+  language: "ur"           # "ur" ka matlab Urdu
 
 output:
   max_clips: 3
@@ -40,8 +40,11 @@ video_output:
   clip_duration_sec: 15         # Default clip length (seconds)
 
 caption_styling:
-  font_name: "Arial"            # Font (e.g., Arial, Impact, Verdana)
+  font_name: "Noto Nastaliq Urdu"  # Urdu font. Agar PC mein nahi hai to "Arial" kar lein
   font_size: 85                 # Font size
   primary_color: "&H0000FFFF"   # Yellow (ASS format: &HAABBGGRR)
   outline_color: "&H00000000"   # Black outline
   animation: "pop"              # Options: "none", "fade", "pop"
+  alignment: 2                  # Caption ki position (2 = Neeche, 5 = Beech, 8 = Upar)
+  margin_v: 150                 # Neeche se kitna upar
+  script: "roman"               # NAYA: "roman" (English alphabets) ya "urdu" (Asli Urdu text)

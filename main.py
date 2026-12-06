@@ -20,7 +20,6 @@ def main():
     print("           AUTO VIDEO CLIPPER - FULL PIPELINE")
     print("*" * 65)
 
-    # 1. Load configuration
     config_path = "config.yaml"
     if not os.path.isfile(config_path):
         print(f"[Error] Configuration file '{config_path}' not found.")
@@ -29,29 +28,27 @@ def main():
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
-    # 2. Validate video
     video_path = args.input_video
     if not os.path.isfile(video_path):
         print(f"[Error] Video file not found at: '{video_path}'")
         sys.exit(1)
 
-    # 3. Override Config with Command Line Arguments
+    # Override Config
     if "video_output" not in config: config["video_output"] = {}
     if "output" not in config: config["output"] = {}
 
     if args.duration:
         config["video_output"]["clip_duration_sec"] = args.duration
-        print(f"🔧 Overriding duration to {args.duration} seconds.")
+        print(f"🔧 Duration: {args.duration}s")
         
     if args.ratio:
         config["video_output"]["aspect_ratio"] = args.ratio
-        print(f"🔧 Overriding aspect ratio to {args.ratio}.")
+        print(f"🔧 Aspect Ratio: {args.ratio}")
 
     if args.num_clips:
         config["output"]["max_clips"] = args.num_clips
-        print(f"🔧 Overriding max clips to {args.num_clips}.")
+        print(f"🔧 Max Clips: {args.num_clips}")
 
-    # 4. Execute master pipeline
     try:
         final_clips = process_video(input_video_path=video_path, config=config)
         if final_clips:
@@ -59,7 +56,7 @@ def main():
         else:
             print("\n[Finished] Pipeline finished with no clips produced.")
     except Exception as exc:
-        print(f"\n[Pipeline Failure] An error occurred during processing: {exc}")
+        print(f"\n[Pipeline Failure] An error occurred: {exc}")
         raise exc
 
 if __name__ == "__main__":

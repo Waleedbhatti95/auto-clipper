@@ -5,8 +5,6 @@ from typing import List, Dict, Any
 from src.analyze_audio import detect_highlights
 from src.analyze_vision import detect_visual_action
 from src.clipper import cut_clip
-from src.transcribe import generate_subtitles
-from src.caption_render import burn_subtitles
 
 def _normalize(values: List[float]) -> List[float]:
     if not values: return values
@@ -52,24 +50,32 @@ def _pick_top_highlights(
     combined: List[float],
     n: int,
     clip_duration: float,
-    min_gap_sec: float,
     total_duration: float,
 ) -> List[Dict[str, Any]]:
+    """
+    Select up to `n` non-overlapping peaks.
+    Yahan humne overlap fix kiya hai: 
+    Do clips ke peak ke darmiyan kam az kam clip_duration ka gap hona chahiye.
+    """
     total_secs = len(combined)
     if total_secs == 0: return []
 
+    # Sort seconds by highest score
     sorted_secs = sorted(range(total_secs), key=lambda s: combined[s], reverse=True)
     accepted: List[int] = []
     
     for sec in sorted_secs:
         if len(accepted) >= n: break
-        if all(abs(sec - a) >= min_gap_sec for a in accepted):
+        
+        # OVERLAP FIX: Ensure the new peak is at least `clip_duration` away from already accepted peaks
+        if all(abs(sec - a) >= clip_duration for a in accepted):
             accepted.append(sec)
 
     results: List[Dict[str, Any]] = []
     for sec in accepted:
         start = max(0.0, float(sec) - (clip_duration / 2))
         end = min(total_duration, start + clip_duration)
+        
         if end == total_duration:
             start = max(0.0, end - clip_duration)
 
@@ -81,6 +87,7 @@ def _pick_top_highlights(
                 "score": combined[sec],
             })
 
+    # Sort chronologically so output is Highlight_01, Highlight_02, etc.
     results.sort(key=lambda h: h["start"])
     return results
 
@@ -101,16 +108,15 @@ def process_video(input_video_path: str, config: dict) -> List[str]:
     audio_weight: float = float(vis_cfg.get("audio_weight", 0.5))
     vision_weight: float = float(vis_cfg.get("vision_weight", 0.5))
     vision_enabled: bool = bool(vis_cfg.get("enabled", True))
-    min_gap: float = float(audio_cfg.get("min_peak_distance_sec", 3))
     max_clips: int = int(config.get("output", {}).get("max_clips", 3))
     
-    # NAYA: Manual Duration
     clip_duration: float = float(video_out_cfg.get("clip_duration_sec", 15))
+    aspect_ratio: str = video_out_cfg.get("aspect_ratio", "16:9")
 
     print("\n" + "=" * 65)
-    print("STARTING AUTO-CLIPPER MASTER PIPELINE")
+    print("STARTING AUTO-CLIPPER (NO CAPTIONS MODE)")
     print(f"Clip Duration : {clip_duration} seconds")
-    print(f"Scoring       : audio×{audio_weight} + vision×{vision_weight}")
+    print(f"Aspect Ratio  : {aspect_ratio}")
     print("=" * 65)
 
     print("\n[Step A] Analysing Audio...")
@@ -150,7 +156,6 @@ def process_video(input_video_path: str, config: dict) -> List[str]:
         combined=combined_timeline,
         n=max_clips,
         clip_duration=clip_duration, 
-        min_gap_sec=min_gap,
         total_duration=total_duration,
     )
 
@@ -163,24 +168,21 @@ def process_video(input_video_path: str, config: dict) -> List[str]:
     for idx, highlight in enumerate(top_highlights, 1):
         start_time = highlight["start"]
         end_time = highlight["end"]
+        score = highlight["score"]
         
         print("\n" + "-" * 65)
         print(f"--- Processing Highlight {idx} of {len(top_highlights)} ---")
-        print(f"Time Window : {start_time:.2f}s -> {end_time:.2f}s ({end_time-start_time:.2f}s)")
+        print(f"Time Window : {start_time:.2f}s -> {end_time:.2f}s ({end_time-start_time:.2f}s) | Score: {score:.4f}")
         print("-" * 65)
 
-        raw_clip_path = os.path.join(temp_dir, f"raw_highlight_{idx:02d}.mp4")
-        cut_clip(input_path=input_video_path, start_time=start_time, end_time=end_time, output_path=raw_clip_path)
-
-        ass_path = os.path.join(temp_dir, f"highlight_{idx:02d}.ass")
-        generate_subtitles(video_path=raw_clip_path, output_ass_path=ass_path, config=config)
-
+        # Sirf clip cut karein
         final_output_path = os.path.join(output_dir, f"highlight_{idx:02d}.mp4")
-        burn_subtitles(
-            video_path=raw_clip_path, 
-            ass_path=ass_path, 
+        cut_clip(
+            input_path=input_video_path, 
+            start_time=start_time, 
+            end_time=end_time, 
             output_path=final_output_path,
-            config=config # <-- Config pass kiya gaya hai
+            aspect_ratio=aspect_ratio
         )
 
         final_clips.append(final_output_path)

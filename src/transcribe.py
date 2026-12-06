@@ -1,98 +1,99 @@
+"""Speech-to-text with word timestamps via faster-whisper (runs locally on CPU or GPU)."""
+from __future__ import annotations
+
 import os
-import sys
-import types
-import whisper
+import threading
+from typing import Callable, Optional
 
-# Windows compatibility fix
-try:
-    import numpy.random
-except Exception:
-    mock_random = types.ModuleType("numpy.random")
-    mock_random.__path__ = []
-    mock_bit_generator = types.ModuleType("numpy.random.bit_generator")
-    class BitGenerator: pass
-    class Generator: pass
-    class RandomState: pass
-    mock_bit_generator.BitGenerator = BitGenerator
-    mock_random.bit_generator = mock_bit_generator
-    mock_random.Generator = Generator
-    mock_random.RandomState = RandomState
-    sys.modules["numpy.random"] = mock_random
-    sys.modules["numpy.random.bit_generator"] = mock_bit_generator
-    import numpy as _np
-    _np.random = mock_random
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-def format_time_ass(seconds: float) -> str:
-    hours = int(seconds // 3600)
-    minutes = int((seconds % 3600) // 60)
-    secs = int(seconds % 60)
-    centisecs = int((seconds - int(seconds)) * 100)
-    return f"{hours}:{minutes:02d}:{secs:02d}.{centisecs:02d}"
+_models: dict = {}
+_lock = threading.Lock()
 
-def generate_subtitles(video_path: str, output_ass_path: str, config: dict) -> str:
-    if not os.path.isfile(video_path):
-        raise FileNotFoundError(f"Input video file not found: {video_path}")
 
-    whisper_cfg = config.get("whisper", {})
-    paths_cfg = config.get("paths", {})
-    style_cfg = config.get("caption_styling", {})
+def _resolve_model(size: str, models_dir: str) -> str:
+    """Prefer a model already on disk (models/faster-whisper-<size>) over downloading."""
+    local = os.path.join(models_dir, f"faster-whisper-{size}")
+    if os.path.isfile(os.path.join(local, "model.bin")):
+        return local
+    return size
 
-    model_size = whisper_cfg.get("model_size", "tiny")
-    language = whisper_cfg.get("language", "en")
-    models_dir = paths_cfg.get("models_dir", "models")
 
-    # Styling Variables from Config
-    font_name = style_cfg.get("font_name", "Arial")
-    font_size = style_cfg.get("font_size", 85)
-    primary_color = style_cfg.get("primary_color", "&H0000FFFF")
-    outline_color = style_cfg.get("outline_color", "&H00000000")
-    animation = style_cfg.get("animation", "pop").lower()
+def _load(size: str, models_dir: str):
+    from faster_whisper import WhisperModel
 
-    os.makedirs(os.path.dirname(output_ass_path) or ".", exist_ok=True)
-    model = whisper.load_model(model_size, download_root=models_dir)
-    result = model.transcribe(video_path, language=language, word_timestamps=True)
+    key = (size, models_dir)
+    with _lock:
+        if key not in _models:
+            device, compute = "cpu", "int8"
+            try:
+                import ctranslate2
+                if ctranslate2.get_cuda_device_count() > 0:
+                    device, compute = "cuda", "float16"
+            except Exception:
+                pass
+            _models[key] = WhisperModel(
+                _resolve_model(size, models_dir),
+                device=device,
+                compute_type=compute,
+                download_root=models_dir,
+                cpu_threads=max(1, (os.cpu_count() or 4)),
+            )
+        return _models[key]
 
-    # Dynamic ASS Header based on Config
-    ass_header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
-WrapStyle: 0
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{font_size},{primary_color},&H000000FF,{outline_color},&H00000000,-1,0,0,0,100,100,0,0,1,6,0,2,10,10,150,1
+def _read_wav(path: str):
+    """Load a 16 kHz mono 16-bit WAV as float32 (avoids faster-whisper's PyAV decoder,
+    which breaks with some PyAV versions)."""
+    import wave
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
+    import numpy as np
 
-    dialogue_lines = []
-    
-    for segment in result.get("segments", []):
-        words = segment.get("words", [])
-        if not words: continue
+    with wave.open(path, "rb") as wf:
+        if wf.getframerate() != 16000 or wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            raise ValueError("Expected 16 kHz mono 16-bit WAV")
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    return pcm.astype(np.float32) / 32768.0
 
-        chunk_size = 3 # 3 words per screen
-        for i in range(0, len(words), chunk_size):
-            chunk = words[i:i + chunk_size]
-            start_time = chunk[0]["start"]
-            end_time = chunk[-1]["end"]
-            text = " ".join([w["word"].strip() for w in chunk]).upper()
-            if not text: continue
 
-            # Animation Logic
-            anim_tag = ""
-            if animation == "fade":
-                anim_tag = r"{\fad(100,100)}" 
-            elif animation == "pop":
-                anim_tag = r"{\t(0,200,\fscx110\fscy110)}"
+def transcribe(
+    audio_path: str,
+    model_size: str = "small",
+    language: Optional[str] = None,
+    models_dir: str = "models",
+    duration: float = 0.0,
+    progress: Optional[Callable[[float, str], None]] = None,
+) -> dict:
+    """Transcribe ``audio_path``.
 
-            start_str = format_time_ass(start_time)
-            end_str = format_time_ass(end_time)
-            dialogue_lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{anim_tag}{text}")
+    Returns ``{"language": str, "words": [{start, end, word}], "segments": [{start, end, text}]}``.
+    """
+    if progress:
+        progress(0.0, f"Loading speech model ({model_size})…")
+    model = _load(model_size, models_dir)
 
-    with open(output_ass_path, "w", encoding="utf-8") as f:
-        f.write(ass_header + "\n".join(dialogue_lines))
+    segments_iter, info = model.transcribe(
+        _read_wav(audio_path),
+        language=language or None,
+        word_timestamps=True,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+        beam_size=1,
+        condition_on_previous_text=False,
+    )
+    total = duration or getattr(info, "duration", 0.0) or 1.0
 
-    return os.path.abspath(output_ass_path)
+    words: list[dict] = []
+    segments: list[dict] = []
+    for seg in segments_iter:
+        text = (seg.text or "").strip()
+        if text:
+            segments.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": text})
+        for w in seg.words or []:
+            token = (w.word or "").strip()
+            if token:
+                words.append({"start": round(w.start, 3), "end": round(w.end, 3), "word": token})
+        if progress:
+            progress(min(seg.end / total, 0.999), f"Transcribing… {seg.end / 60:.1f} / {total / 60:.1f} min")
+
+    return {"language": info.language, "words": words, "segments": segments}

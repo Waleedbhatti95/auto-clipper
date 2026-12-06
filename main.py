@@ -1,66 +1,74 @@
+"""Auto Clipper - command line.
+
+Examples:
+    python main.py input/gameplay.mp4
+    python main.py "https://www.youtube.com/watch?v=..." -n 5 -l 45 --layout split --style karaoke
+
+For the web app run:  python server.py
 """
-Auto Video Clipper - Main Application Entry Point.
-"""
+import argparse
 import os
 import sys
-import yaml
-import argparse
-from src.pipeline import process_video
+import time
 
-def main():
-    parser = argparse.ArgumentParser(description="Auto Video Clipper - Generate viral clips.")
-    parser.add_argument("input_video", help="Path to input video (e.g., input/gameplay.webm)")
-    parser.add_argument("-d", "--duration", type=int, help="Clip duration in seconds (e.g., 30, 60)")
-    parser.add_argument("-r", "--ratio", choices=["9:16", "16:9"], help="Aspect ratio: '9:16' or '16:9'")
-    parser.add_argument("-n", "--num_clips", type=int, help="Number of clips to generate")
-    
-    args = parser.parse_args()
+from src import captions
+from src.pipeline import JobStore, sanitize_options
 
-    print("*" * 65)
-    print("           AUTO VIDEO CLIPPER - FULL PIPELINE")
-    print("*" * 65)
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
-    # 1. Load configuration
-    config_path = "config.yaml"
-    if not os.path.isfile(config_path):
-        print(f"[Error] Configuration file '{config_path}' not found.")
-        sys.exit(1)
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Clip viral moments from a video file or link.")
+    ap.add_argument("source", help="Video file path or link (YouTube, Twitch, Kick, TikTok…)")
+    ap.add_argument("-n", "--num-clips", type=int, default=3)
+    ap.add_argument("-l", "--length", type=float, default=30, help="Target clip length in seconds")
+    ap.add_argument("--layout", choices=["original", "crop", "blur", "split"], default="crop")
+    ap.add_argument("--cam", default="0.02,0.04,0.26,0.30",
+                    help="Facecam box for split layout as x,y,w,h fractions of the frame")
+    ap.add_argument("--style", choices=list(captions.STYLES) + ["none"], default="bold")
+    ap.add_argument("--language", default="", help="Language code (en, ur, hi…); empty = auto")
+    ap.add_argument("--model", default="small", help="Whisper model: tiny, base, small, medium, large-v3")
+    args = ap.parse_args()
 
-    # 2. Validate video
-    video_path = args.input_video
-    if not os.path.isfile(video_path):
-        print(f"[Error] Video file not found at: '{video_path}'")
-        sys.exit(1)
+    x, y, w, h = (float(v) for v in args.cam.split(","))
+    opts = sanitize_options({
+        "num_clips": args.num_clips, "clip_length": args.length, "layout": args.layout,
+        "cam_box": {"x": x, "y": y, "w": w, "h": h}, "language": args.language, "model": args.model,
+        "captions": {"enabled": args.style != "none", "style": args.style if args.style != "none" else "bold"},
+    })
 
-    # 3. Override Config with Command Line Arguments
-    if "video_output" not in config: config["video_output"] = {}
-    if "output" not in config: config["output"] = {}
+    store = JobStore(os.path.join(ROOT, "output"), os.path.join(ROOT, "models"))
+    if os.path.isfile(args.source):
+        job_id = store.create(os.path.splitext(os.path.basename(args.source))[0], "file")
+        store.submit_file(job_id, os.path.abspath(args.source))
+    else:
+        job_id = store.create("link", "url", args.source)
+        store.submit_url(job_id, args.source)
 
-    if args.duration:
-        config["video_output"]["clip_duration_sec"] = args.duration
-        print(f"🔧 Overriding duration to {args.duration} seconds.")
-        
-    if args.ratio:
-        config["video_output"]["aspect_ratio"] = args.ratio
-        print(f"🔧 Overriding aspect ratio to {args.ratio}.")
+    def wait() -> dict:
+        last = ""
+        while True:
+            job = store.get(job_id)
+            line = f"[{job['progress'] * 100:5.1f}%] {job['message']}"
+            if line != last:
+                print(line, flush=True)
+                last = line
+            if store.tasks.unfinished_tasks == 0:
+                return store.get(job_id)
+            time.sleep(0.5)
 
-    if args.num_clips:
-        config["output"]["max_clips"] = args.num_clips
-        print(f"🔧 Overriding max clips to {args.num_clips}.")
+    job = wait()
+    if job["status"] != "ready":
+        sys.exit(f"Failed to load video: {job.get('error')}")
+    store.submit_generate(job_id, opts)
+    job = wait()
+    if job["status"] != "done":
+        sys.exit(f"Failed: {job.get('error')}")
+    print(f"\nDone - {len(job['clips'])} clip(s) in {os.path.join(store.dir(job_id), 'clips')}")
+    for c in job["clips"]:
+        print(f"  #{c['rank']}  score {c['score']:>2}  {c['start']:.1f}s-{c['end']:.1f}s  "
+              f"{', '.join(c['reasons'])}  | {c['title']}")
 
-    # 4. Execute master pipeline
-    try:
-        final_clips = process_video(input_video_path=video_path, config=config)
-        if final_clips:
-            print(f"\n[Success] Pipeline finished successfully! Produced {len(final_clips)} clip(s).")
-        else:
-            print("\n[Finished] Pipeline finished with no clips produced.")
-    except Exception as exc:
-        print(f"\n[Pipeline Failure] An error occurred during processing: {exc}")
-        raise exc
 
 if __name__ == "__main__":
     main()

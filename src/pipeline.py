@@ -1,192 +1,340 @@
+"""Job orchestration: load a source, analyse it once, render clips as often as you like.
+
+Layout of a job folder (``output/<job_id>/``)::
+
+    source.mp4              downloaded / uploaded video
+    preview.jpg             frame used by the UI to place the facecam box
+    signals.npz             per-second loudness + motion (cached)
+    transcript_<model>_<lang>.json   word-level transcript (cached)
+    clips/clip_01.mp4 ...   rendered clips (replaced on every Generate)
+    job.json                job state
+"""
+from __future__ import annotations
+
+import json
 import os
-import math
-from typing import List, Dict, Any
+import queue
+import re
+import shutil
+import threading
+import time
+import traceback
+import uuid
+from typing import Any, Callable, Optional
 
-from src.analyze_audio import detect_highlights
-from src.analyze_vision import detect_visual_action
-from src.clipper import cut_clip
-from src.transcribe import generate_subtitles
-from src.caption_render import burn_subtitles
+from src import analyze, captions, highlights, media, render, transcribe
+from src.ingest import download_video
 
-def _normalize(values: List[float]) -> List[float]:
-    if not values: return values
-    lo, hi = min(values), max(values)
-    span = hi - lo
-    if span == 0: return [0.5] * len(values)
-    return [(v - lo) / span for v in values]
+ACTIVE = ("loading", "queued", "processing")
 
-def _build_combined_timeline(
-    audio_highlights: List[Dict[str, Any]],
-    vision_scores: List[Dict[str, Any]],
-    total_duration: float,
-    audio_weight: float,
-    vision_weight: float,
-) -> List[float]:
-    total_secs = math.ceil(total_duration)
-    combined = [0.0] * total_secs
+DEFAULT_OPTIONS: dict[str, Any] = {
+    "num_clips": 3,
+    "clip_length": 30,
+    "layout": "crop",            # original | crop | blur | split
+    "cam_box": {"x": 0.02, "y": 0.04, "w": 0.26, "h": 0.30},
+    "cam_position": "top",
+    "split_ratio": 0.4,
+    "focus_x": 0.5,
+    "language": "",              # "" = auto-detect
+    "model": "small",
+    "captions": {
+        "enabled": True, "style": "bold", "position": "auto", "words": None,
+        "uppercase": None, "highlight": None, "size": "m",
+    },
+}
 
-    audio_raw = [0.0] * total_secs
-    if audio_highlights:
-        for hl in audio_highlights:
-            start_s = int(hl["start"])
-            end_s = min(int(math.ceil(hl["end"])), total_secs)
-            peak_score = float(hl.get("score", 0.0))
-            for s in range(start_s, end_s):
-                if peak_score > audio_raw[s]: audio_raw[s] = peak_score
+MODELS = ("tiny", "base", "small", "medium", "large-v3")
 
-    audio_norm = _normalize(audio_raw)
 
-    vision_map: Dict[int, float] = {}
-    for entry in vision_scores:
-        vision_map[int(entry["second"])] = float(entry["score"])
+def _clamp(v: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        return min(hi, max(lo, float(v)))
+    except (TypeError, ValueError):
+        return default
 
-    vision_raw = [vision_map.get(s, 0.0) for s in range(total_secs)]
-    vision_norm = _normalize(vision_raw)
 
-    for s in range(total_secs):
-        combined[s] = round(audio_weight * audio_norm[s] + vision_weight * vision_norm[s], 4)
+def sanitize_options(raw: dict | None) -> dict:
+    raw = raw or {}
+    o = json.loads(json.dumps(DEFAULT_OPTIONS))
+    o["num_clips"] = int(_clamp(raw.get("num_clips"), 1, 20, 3))
+    o["clip_length"] = _clamp(raw.get("clip_length"), 8, 180, 30)
+    if raw.get("layout") in ("original", "crop", "blur", "split"):
+        o["layout"] = raw["layout"]
+    box = raw.get("cam_box") or {}
+    if isinstance(box, dict):
+        b = {k: _clamp(box.get(k), 0, 1, o["cam_box"][k]) for k in ("x", "y", "w", "h")}
+        b["w"], b["h"] = max(0.03, min(b["w"], 1 - b["x"])), max(0.03, min(b["h"], 1 - b["y"]))
+        o["cam_box"] = b
+    o["cam_position"] = "bottom" if raw.get("cam_position") == "bottom" else "top"
+    o["split_ratio"] = _clamp(raw.get("split_ratio"), 0.25, 0.6, 0.4)
+    o["focus_x"] = _clamp(raw.get("focus_x"), 0, 1, 0.5)
+    lang = str(raw.get("language") or "").strip().lower()
+    o["language"] = lang if re.fullmatch(r"[a-z]{2,3}", lang) else ""
+    if raw.get("model") in MODELS:
+        o["model"] = raw["model"]
+    c = raw.get("captions") or {}
+    oc = o["captions"]
+    oc["enabled"] = bool(c.get("enabled", True))
+    if c.get("style") in captions.STYLES:
+        oc["style"] = c["style"]
+    if c.get("position") in ("auto", "top", "middle", "bottom"):
+        oc["position"] = c["position"]
+    if c.get("words"):
+        oc["words"] = int(_clamp(c["words"], 1, 8, 3))
+    if isinstance(c.get("uppercase"), bool):
+        oc["uppercase"] = c["uppercase"]
+    if isinstance(c.get("highlight"), str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c["highlight"]):
+        oc["highlight"] = c["highlight"]
+    if c.get("size") in ("s", "m", "l"):
+        oc["size"] = c["size"]
+    return o
 
-    return combined
 
-def _pick_top_highlights(
-    combined: List[float],
-    n: int,
-    clip_duration: float,
-    min_gap_sec: float,
-    total_duration: float,
-) -> List[Dict[str, Any]]:
-    total_secs = len(combined)
-    if total_secs == 0: return []
+class JobStore:
+    """In-memory job registry persisted to ``<root>/<id>/job.json`` plus a single worker thread."""
 
-    sorted_secs = sorted(range(total_secs), key=lambda s: combined[s], reverse=True)
-    accepted: List[int] = []
-    
-    for sec in sorted_secs:
-        if len(accepted) >= n: break
-        if all(abs(sec - a) >= min_gap_sec for a in accepted):
-            accepted.append(sec)
+    def __init__(self, root: str, models_dir: str):
+        self.root = os.path.abspath(root)
+        self.models_dir = os.path.abspath(models_dir)
+        os.makedirs(self.root, exist_ok=True)
+        self.jobs: dict[str, dict] = {}
+        self.lock = threading.RLock()
+        self.tasks: "queue.Queue[tuple[Callable, tuple]]" = queue.Queue()
+        self._load_existing()
+        threading.Thread(target=self._worker, daemon=True, name="clip-worker").start()
 
-    results: List[Dict[str, Any]] = []
-    for sec in accepted:
-        start = max(0.0, float(sec) - (clip_duration / 2))
-        end = min(total_duration, start + clip_duration)
-        if end == total_duration:
-            start = max(0.0, end - clip_duration)
+    # ----------------------------------------------------------------- state
+    def _load_existing(self) -> None:
+        for name in os.listdir(self.root):
+            path = os.path.join(self.root, name, "job.json")
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    job = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if job.get("status") in ACTIVE:
+                has_source = bool(job.get("source_path")) and os.path.isfile(job["source_path"])
+                job["status"] = "ready" if has_source and job.get("info") else "error"
+                job["error"] = None if job["status"] == "ready" else "Interrupted (server restarted)."
+                job["message"] = "Interrupted - press Generate to run again." if job["status"] == "ready" else ""
+            self.jobs[job["id"]] = job
 
-        if end > start:
-            results.append({
-                "peak_time": float(sec),
-                "start": round(start, 2),
-                "end": round(end, 2),
-                "score": combined[sec],
-            })
+    def dir(self, job_id: str) -> str:
+        return os.path.join(self.root, job_id)
 
-    results.sort(key=lambda h: h["start"])
-    return results
+    def get(self, job_id: str) -> Optional[dict]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            return json.loads(json.dumps(job)) if job else None
 
-def process_video(input_video_path: str, config: dict) -> List[str]:
-    if not os.path.isfile(input_video_path):
-        raise FileNotFoundError(f"Input video file not found: {input_video_path}")
+    def list(self) -> list[dict]:
+        with self.lock:
+            jobs = sorted(self.jobs.values(), key=lambda j: j.get("created", 0), reverse=True)
+            return [
+                {k: j.get(k) for k in ("id", "title", "status", "created", "preview", "info")}
+                | {"clip_count": len(j.get("clips") or [])}
+                for j in jobs
+            ]
 
-    paths_cfg = config.get("paths", {})
-    output_dir = paths_cfg.get("output_dir", "output")
-    temp_dir = paths_cfg.get("temp_dir", "temp")
-    audio_cfg = config.get("audio_analysis", config.get("audio", {}))
-    vis_cfg = config.get("vision_analysis", config.get("vision", {}))
-    video_out_cfg = config.get("video_output", {})
+    def update(self, job_id: str, persist: bool = False, **fields: Any) -> None:
+        with self.lock:
+            job = self.jobs[job_id]
+            job.update(fields)
+            job["updated"] = time.time()
+            if persist:
+                tmp = os.path.join(self.dir(job_id), "job.json.tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(job, f, ensure_ascii=False, indent=1)
+                os.replace(tmp, os.path.join(self.dir(job_id), "job.json"))
 
-    os.makedirs(output_dir, exist_ok=True)
-    os.makedirs(temp_dir, exist_ok=True)
+    def delete(self, job_id: str) -> bool:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job or job.get("status") in ("loading", "processing"):
+                return False
+            self.jobs.pop(job_id)
+        shutil.rmtree(self.dir(job_id), ignore_errors=True)
+        return True
 
-    audio_weight: float = float(vis_cfg.get("audio_weight", 0.5))
-    vision_weight: float = float(vis_cfg.get("vision_weight", 0.5))
-    vision_enabled: bool = bool(vis_cfg.get("enabled", True))
-    min_gap: float = float(audio_cfg.get("min_peak_distance_sec", 3))
-    max_clips: int = int(config.get("output", {}).get("max_clips", 3))
-    
-    # NAYA: Manual Duration
-    clip_duration: float = float(video_out_cfg.get("clip_duration_sec", 15))
+    # ------------------------------------------------------------ public API
+    def create(self, title: str, source_type: str, url: str = "") -> str:
+        job_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        os.makedirs(self.dir(job_id), exist_ok=True)
+        with self.lock:
+            self.jobs[job_id] = {
+                "id": job_id, "created": time.time(), "title": title, "source_type": source_type,
+                "source_url": url, "source_path": None, "status": "loading", "stage": "source",
+                "progress": 0.0, "message": "Starting…", "error": None, "info": None, "preview": None,
+                "options": DEFAULT_OPTIONS, "clips": [], "version": 0,
+            }
+        self.update(job_id, persist=True)
+        return job_id
 
-    print("\n" + "=" * 65)
-    print("STARTING AUTO-CLIPPER MASTER PIPELINE")
-    print(f"Clip Duration : {clip_duration} seconds")
-    print(f"Scoring       : audio×{audio_weight} + vision×{vision_weight}")
-    print("=" * 65)
+    def submit_url(self, job_id: str, url: str) -> None:
+        self.tasks.put((self._ingest, (job_id, url, None)))
 
-    print("\n[Step A] Analysing Audio...")
-    audio_highlights = detect_highlights(video_path=input_video_path, config=config)
+    def submit_file(self, job_id: str, path: str) -> None:
+        self.tasks.put((self._ingest, (job_id, None, path)))
 
-    if audio_highlights:
-        total_duration: float = max(h["end"] for h in audio_highlights)
-    else:
-        import cv2
-        cap = cv2.VideoCapture(input_video_path)
-        fps_v = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total_frames_v = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
-        total_duration = total_frames_v / fps_v
+    def submit_generate(self, job_id: str, options: dict) -> None:
+        self.update(job_id, persist=True, status="queued", stage="queued", progress=0.0,
+                    message="Waiting in queue…", error=None, options=options)
+        self.tasks.put((self._generate, (job_id, options)))
 
-    vision_scores: List[Dict[str, Any]] = []
-    if vision_enabled:
-        print("\n[Step A2] Analysing Video Motion...")
+    # ---------------------------------------------------------------- worker
+    def _worker(self) -> None:
+        while True:
+            fn, args = self.tasks.get()
+            job_id = args[0]
+            try:
+                fn(*args)
+            except Exception as exc:  # report every failure to the UI
+                traceback.print_exc()
+                with self.lock:
+                    prev = self.jobs.get(job_id, {})
+                    ready = prev.get("info") is not None and prev.get("source_path")
+                if job_id in self.jobs:
+                    self.update(job_id, persist=True, status="error" if not ready else "failed",
+                                error=str(exc) or exc.__class__.__name__, message="")
+            finally:
+                self.tasks.task_done()
+
+    def _progress(self, job_id: str, lo: float, hi: float) -> Callable[[float, str], None]:
+        def cb(frac: float, msg: str) -> None:
+            self.update(job_id, progress=round(lo + (hi - lo) * max(0.0, min(1.0, frac)), 4), message=msg)
+        return cb
+
+    def _ingest(self, job_id: str, url: Optional[str], path: Optional[str]) -> None:
+        media.require_tools()
+        jdir = self.dir(job_id)
+        if url:
+            self.update(job_id, stage="download", message="Fetching video info…")
+            got = download_video(url, jdir, progress=self._progress(job_id, 0.0, 0.95))
+            src, title = got["path"], got["title"]
+        else:
+            src, title = path, self.get(job_id)["title"]
+        self.update(job_id, message="Reading video…", progress=0.96)
+        info = media.probe(src)
+        if info["duration"] <= 0:
+            raise RuntimeError("Could not read the video duration - the file may be corrupt.")
+        self.update(job_id, message="Checking for black bars…", progress=0.97)
+        info["crop"] = media.detect_bars(src, info["duration"], info["width"], info["height"])
+        media.extract_frame(src, min(info["duration"] * 0.3, max(0.0, info["duration"] - 1)),
+                            os.path.join(jdir, "preview.jpg"), crop=info["crop"])
+        self.update(job_id, persist=True, status="ready", stage="ready", progress=1.0,
+                    message="Ready", title=title, source_path=src, info=info,
+                    preview=f"/files/{job_id}/preview.jpg?t={int(time.time())}")
+
+    def _transcript_cache(self, job_id: str, opts: dict) -> str:
+        return os.path.join(self.dir(job_id), f"transcript_{opts['model']}_{opts['language'] or 'auto'}.json")
+
+    def _analyse(self, job_id: str, src: str, info: dict, opts: dict):
+        """Return (loudness, motion, transcript), computing only what is not cached yet."""
+        import numpy as np
+
+        sig_path = os.path.join(self.dir(job_id), "signals.npz")
+        tr_path = self._transcript_cache(job_id, opts)
+        signals = analyze.load_signals(sig_path)
+        transcript = None
+        if os.path.isfile(tr_path):
+            with open(tr_path, encoding="utf-8") as f:
+                transcript = json.load(f)
+        if not info.get("has_audio"):
+            transcript = transcript or {"language": "", "words": [], "segments": []}
+
+        wav = os.path.join(self.dir(job_id), "audio.wav")
         try:
-            vision_scores = detect_visual_action(video_path=input_video_path, config=config)
-        except Exception as exc:
-            print(f"[Step A2] Vision analysis failed ({exc}). Continuing with audio only.")
-            audio_weight, vision_weight = 1.0, 0.0
-    else:
-        audio_weight, vision_weight = 1.0, 0.0
+            if info.get("has_audio") and (signals is None or transcript is None):
+                self.update(job_id, stage="analyze", progress=0.01, message="Extracting audio…")
+                media.extract_audio(src, wav)
+            if signals is None:
+                loud = (analyze.loudness_per_second(wav, info["duration"]) if info.get("has_audio")
+                        else np.zeros(1, dtype=np.float32))
+                self.update(job_id, stage="analyze", progress=0.04, message="Scanning video for action…")
+                motion = analyze.motion_per_second(src, info["duration"])
+                analyze.save_signals(sig_path, loud, motion)
+                signals = (loud, motion)
+            if transcript is None:
+                self.update(job_id, stage="transcribe", progress=0.1)
+                transcript = transcribe.transcribe(wav, opts["model"], opts["language"] or None,
+                                                   self.models_dir, info["duration"],
+                                                   self._progress(job_id, 0.1, 0.6))
+                with open(tr_path, "w", encoding="utf-8") as f:
+                    json.dump(transcript, f, ensure_ascii=False)
+        finally:
+            if os.path.exists(wav):
+                os.remove(wav)
+        return signals[0], signals[1], transcript
 
-    if not audio_highlights and not vision_scores:
-        print("\n[Pipeline] No signal from audio or vision analysis. Exiting.")
-        return []
+    def _generate(self, job_id: str, opts: dict) -> None:
+        media.require_tools()
+        job = self.get(job_id)
+        src, info = job["source_path"], job["info"]
+        if not src or not os.path.isfile(src):
+            raise RuntimeError("Source video is missing - load it again.")
+        jdir = self.dir(job_id)
+        self.update(job_id, status="processing", stage="analyze", progress=0.0, message="Analysing…")
 
-    print("\n[Step B] Combining Scores...")
-    combined_timeline = _build_combined_timeline(
-        audio_highlights, vision_scores, total_duration, audio_weight, vision_weight
-    )
+        loud, motion, tr = self._analyse(job_id, src, info, opts)
+        words = tr.get("words", [])
 
-    top_highlights = _pick_top_highlights(
-        combined=combined_timeline,
-        n=max_clips,
-        clip_duration=clip_duration, 
-        min_gap_sec=min_gap,
-        total_duration=total_duration,
-    )
+        self.update(job_id, stage="detect", progress=0.6, message="Finding viral moments…")
+        moments = highlights.find_highlights(info["duration"], loud, motion, words,
+                                             opts["num_clips"], opts["clip_length"])
+        if not moments:
+            raise RuntimeError("No usable moments found in this video.")
 
-    if not top_highlights:
-        print("\n[Pipeline] Combined scoring found no highlight windows. Exiting.")
-        return []
+        clips_dir = os.path.join(jdir, "clips")
+        self.update(job_id, clips=[])
+        shutil.rmtree(clips_dir, ignore_errors=True)
+        os.makedirs(clips_dir, exist_ok=True)
+        version = int(job.get("version", 0)) + 1
+        cap = opts["captions"]
+        crop = info.get("crop")
+        src_w, src_h = (crop["w"], crop["h"]) if crop else (info["width"], info["height"])
+        _, out_w, out_h, anchor = render.build_filter(opts["layout"], src_w, src_h, opts)
 
-    final_clips: List[str] = []
+        clips = []
+        span = 0.4 / len(moments)
+        for i, m in enumerate(moments, 1):
+            base = 0.6 + span * (i - 1)
+            self.update(job_id, stage="render", progress=round(base, 4),
+                        message=f"Rendering clip {i} of {len(moments)}…")
+            name = f"clip_{i:02d}"
+            ass_path = None
+            if cap["enabled"] and words:
+                ass_path = os.path.join(clips_dir, f"{name}.ass")
+                with open(ass_path, "w", encoding="utf-8") as f:
+                    f.write(captions.build_ass(
+                        words, m["start"], m["end"], out_w, out_h, cap["style"], cap["position"],
+                        cap["words"], cap["uppercase"], cap["highlight"], cap["size"],
+                        anchor_y=anchor if opts["layout"] == "split" else None,
+                    ))
+            out = os.path.join(clips_dir, f"{name}.mp4")
+            render.render_clip(src, m["start"], m["end"], out, opts["layout"], src_w, src_h,
+                               opts, ass_path, info.get("has_audio", True), crop)
+            media.extract_frame(out, min(1.0, (m["end"] - m["start"]) / 2), os.path.join(clips_dir, f"{name}.jpg"), 360)
+            q = f"?v={version}"
+            clips.append({
+                **m,
+                "title": _title(m["text"], i),
+                "duration": round(m["end"] - m["start"], 2),
+                "url": f"/files/{job_id}/clips/{name}.mp4{q}",
+                "thumb": f"/files/{job_id}/clips/{name}.jpg{q}",
+                "width": out_w, "height": out_h,
+            })
+            self.update(job_id, clips=clips)
 
-    for idx, highlight in enumerate(top_highlights, 1):
-        start_time = highlight["start"]
-        end_time = highlight["end"]
-        
-        print("\n" + "-" * 65)
-        print(f"--- Processing Highlight {idx} of {len(top_highlights)} ---")
-        print(f"Time Window : {start_time:.2f}s -> {end_time:.2f}s ({end_time-start_time:.2f}s)")
-        print("-" * 65)
+        self.update(job_id, persist=True, status="done", stage="done", progress=1.0,
+                    message=f"{len(clips)} clip{'s' if len(clips) != 1 else ''} ready",
+                    clips=clips, version=version, language=tr.get("language", ""))
 
-        raw_clip_path = os.path.join(temp_dir, f"raw_highlight_{idx:02d}.mp4")
-        cut_clip(input_path=input_video_path, start_time=start_time, end_time=end_time, output_path=raw_clip_path)
 
-        ass_path = os.path.join(temp_dir, f"highlight_{idx:02d}.ass")
-        generate_subtitles(video_path=raw_clip_path, output_ass_path=ass_path, config=config)
-
-        final_output_path = os.path.join(output_dir, f"highlight_{idx:02d}.mp4")
-        burn_subtitles(
-            video_path=raw_clip_path, 
-            ass_path=ass_path, 
-            output_path=final_output_path,
-            config=config # <-- Config pass kiya gaya hai
-        )
-
-        final_clips.append(final_output_path)
-
-    print("\n" + "=" * 65)
-    print(f"PIPELINE COMPLETE. {len(final_clips)} clips generated.")
-    print("=" * 65)
-
-    return final_clips
+def _title(text: str, idx: int) -> str:
+    text = (text or "").strip()
+    if not text:
+        return f"Moment {idx}"
+    first = re.split(r"(?<=[.!?؟।])\s", text, maxsplit=1)[0]
+    return first if len(first) <= 70 else first[:67].rsplit(" ", 1)[0] + "…"

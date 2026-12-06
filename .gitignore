@@ -28,3 +28,6 @@ models/*
 # Environment configurations
 .env
 .env.*
+
+# Local dev tooling
+.claude/

@@ -15,5 +15,6 @@ $py = ".build-venv\Scripts\python.exe"
 
 Copy-Item packaging\README-windows.txt dist\Clipper\README.txt
 if (Test-Path dist\Clipper-windows.zip) { Remove-Item dist\Clipper-windows.zip }
-Compress-Archive -Path dist\Clipper -DestinationPath dist\Clipper-windows.zip
+# tar.exe (built into Windows 10+) writes standard zips; Compress-Archive in PowerShell 5 uses backslash paths
+tar.exe -a -c -f dist\Clipper-windows.zip -C dist Clipper
 Write-Host "Built dist\Clipper-windows.zip"
